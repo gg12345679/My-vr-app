@@ -1,14 +1,422 @@
-<script src="https://aframe.io/releases/1.7.0/aframe.min.js"></script>
-<a-scene>
-  <a-sky color="#87CEEB"></a-sky>
-  <a-plane rotation="-90 0 0" width="30" height="30" color="#4CAF50"></a-plane>
-  <a-box id="box" class="hit" position="0 1.5 -3" color="red"
-    animation="property: rotation; to: 0 360 0; loop: true; dur: 5000"></a-box>
-  <a-entity laser-controls="hand: right" raycaster="objects: .hit"></a-entity>
-</a-scene>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Menu</title>
+<!-- The 3D engine: tries 3 different places in case one is blocked -->
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.7.0/dist/aframe.min.js"></script>
+<script>window.AFRAME || document.write('<script src="https://unpkg.com/aframe@1.7.0/dist/aframe.min.js"><\/script>')</script>
+<script>window.AFRAME || document.write('<script src="https://aframe.io/releases/1.7.0/aframe.min.js"><\/script>')</script>
+<style>
+  body{margin:0;background:#15152a}
+  #help{position:fixed;left:12px;bottom:12px;z-index:5;color:#fff;background:#000a;max-width:60%;
+    font:15px/1.5 system-ui,sans-serif;padding:8px 12px;border-radius:8px;pointer-events:none}
+</style>
 <script>
-  const box = document.querySelector('#box');
-  box.addEventListener('click', () => {
-    box.setAttribute('color', '#' + Math.random().toString(16).slice(2, 8));
+/* ====== SETTINGS: change these! ====== */
+const MENU_TITLE = 'MY VR MENU';
+const MENU_COLOR = '#8b5cf6';
+const PEN_COLORS = ['#ff3355', '#ffd23f', '#3ddc84', '#38bdf8', '#c084fc', '#ffffff'];
+const TINTS      = ['Off', '#ff0044', '#0066ff', '#9333ea', '#00c853', '#ff9100'];
+const SITES = {
+  YouTube: 'https://www.youtube.com',
+  TikTok:  'https://www.tiktok.com',
+  Roblox:  'https://www.roblox.com',
+  Spotify: 'https://open.spotify.com',
+  Google:  'https://www.google.com',
+  Claude:  'https://claude.ai',
+};
+
+/* ====== THE MENU: tabs and buttons ====== */
+const on = {};                       // on.draw is true when Draw is ON
+let penColor = 0, penSize = 1, tint = 0;
+const PAGES = {
+  Draw: [
+    { id: 'draw', name: 'Draw' },
+    { id: 'rainbowPen', name: 'Rainbow Pen' },
+    { name: 'Pen Color', color: () => PEN_COLORS[penColor], action: () => { penColor = (penColor + 1) % PEN_COLORS.length; } },
+    { name: () => 'Size: ' + ['Thin', 'Normal', 'Thick'][penSize], action: () => { penSize = (penSize + 1) % 3; } },
+    { name: 'Undo', action: () => undo() },
+    { name: 'Clear Drawing', action: () => { while (strokes.length) undo(); } },
+  ],
+  Room: [
+    { name: 'Room Tint', color: () => tint ? TINTS[tint] : null, action: () => { tint = (tint + 1) % TINTS.length; } },
+    { id: 'dark', name: 'Dark Room' },
+    { id: 'rainbow', name: 'Rainbow Room' },
+    { id: 'stars', name: 'Stars' },
+    { id: 'snow', name: 'Snow' },
+    { id: 'grid', name: 'Floor Grid' },
+  ],
+  Things: [
+    { name: 'Add Block', action: () => addThing('block') },
+    { name: 'Add Ball', action: () => addThing('ball') },
+    { name: 'Add Ring', action: () => addThing('ring') },
+    { id: 'float', name: 'No Gravity' },
+    { id: 'bouncy', name: 'Bouncy' },
+    { name: 'Clear Things', action: () => clearThings() },
+  ],
+  Tools: [
+    { id: 'clock', name: 'Clock' },
+    { id: 'fps', name: 'Show FPS' },
+    { name: 'Timer +1 min', action: () => { timerEnd = Math.max(timerEnd, Date.now()) + 60000; } },
+    { name: 'Stop Timer', action: () => { timerEnd = 0; } },
+    { id: 'pin', name: 'Pin Menu' },
+    { name: 'Exit', action: () => scene.exitVR() },
+  ],
+  Apps: Object.keys(SITES).map(name => ({ name, action: () => openSite(SITES[name]) })),
+};
+
+/* ====== HOW IT WORKS ====== */
+let T, scene, cam, menu, menuMesh, info, tintBall, stars, snow, grid, pen, audio;
+let page = 'Draw', hover = null, timerEnd = 0, hue = 0, fps = 0, frames = 0, fpsTime = 0, infoTime = 0;
+let stroke = null, held = null, infoPlaced = false;
+const strokes = [], things = [], was = {};
+const hands = { left: null, right: null };       // where your controllers are
+const MW = 0.36, MH = 0.33, CW = 900, CH = 825;   // menu size, and its picture size
+const rand = (a, b) => a + Math.random() * (b - a);
+
+/* ---- sound and buzz ---- */
+function beep(freq, time) {
+  try {
+    audio = audio || new AudioContext(); audio.resume();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = freq; g.gain.setValueAtTime(0.12, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + time);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + time);
+  } catch (e) { /* no sound is fine */ }
+}
+function buzz(power, ms) {
+  const act = hands.right && hands.right.pad && hands.right.pad.hapticActuators;
+  if (act && act[0] && act[0].pulse) act[0].pulse(power, ms);
+}
+
+/* ---- the menu picture ---- */
+function picture(w, h) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const tex = new T.CanvasTexture(c); tex.colorSpace = T.SRGBColorSpace; tex.anisotropy = 4;
+  return { g: c.getContext('2d'), tex };
+}
+function round(g, x, y, w, h, r, fill, line) {
+  g.beginPath(); g.roundRect(x, y, w, h, r); g.fillStyle = fill; g.fill();
+  if (line) { g.lineWidth = 6; g.strokeStyle = line; g.stroke(); }
+}
+// Every spot you can press: { x, y, w, h, tab } or { x, y, w, h, item }
+function spots() {
+  const names = Object.keys(PAGES), tw = (CW - 80) / names.length, list = [];
+  names.forEach((tab, i) => list.push({ key: 't' + i, tab, x: 40 + i * tw + 4, y: 130, w: tw - 8, h: 90 }));
+  PAGES[page].forEach((item, i) => list.push({ key: page + i, item, x: i % 2 ? 460 : 40, y: 250 + Math.floor(i / 2) * 178, w: 400, h: 158 }));
+  return list;
+}
+let art;
+function drawMenu() {
+  const g = art.g; g.clearRect(0, 0, CW, CH);
+  round(g, 6, 6, CW - 12, CH - 12, 48, '#0d0d18', MENU_COLOR);
+  g.textBaseline = 'middle'; g.textAlign = 'center'; g.fillStyle = '#fff';
+  g.font = 'bold 62px system-ui,sans-serif'; g.fillText(MENU_TITLE, CW / 2, 74);
+  for (const s of spots()) {
+    const line = hover === s.key ? '#fff' : null, mx = s.x + s.w / 2, my = s.y + s.h / 2;
+    if (s.tab) {
+      round(g, s.x, s.y, s.w, s.h, 22, s.tab === page ? MENU_COLOR : '#22223a', line);
+      g.fillStyle = '#fff'; g.font = 'bold 38px system-ui,sans-serif'; g.fillText(s.tab, mx, my);
+      continue;
+    }
+    const it = s.item, active = it.id && on[it.id], name = typeof it.name === 'function' ? it.name() : it.name;
+    round(g, s.x, s.y, s.w, s.h, 30, active ? '#15803d' : it.id ? '#2a2a3d' : '#1e3a8a', line);
+    g.fillStyle = '#fff'; g.font = 'bold 46px system-ui,sans-serif';
+    if (it.id) {
+      g.fillText(name, mx, my - 24);
+      g.font = 'bold 36px system-ui,sans-serif'; g.fillStyle = active ? '#fff' : '#a5a5bd'; g.fillText(active ? 'ON' : 'OFF', mx, my + 34);
+    } else if (it.color) {
+      g.fillText(name, mx, my - 26);
+      const c = it.color();
+      if (c) round(g, mx - 90, my + 14, 180, 40, 20, c, '#fff');
+      else { g.font = 'bold 36px system-ui,sans-serif'; g.fillText('Off', mx, my + 34); }
+    } else g.fillText(name, mx, my);
+  }
+  art.tex.needsUpdate = true;
+}
+function spotAt(uv) {
+  const x = uv.x * CW, y = (1 - uv.y) * CH;
+  return spots().find(s => x > s.x && x < s.x + s.w && y > s.y && y < s.y + s.h);
+}
+function press(s) {
+  beep(700, 0.08); buzz(0.6, 40);
+  if (s.tab) page = s.tab;
+  else if (s.item.id) on[s.item.id] = !on[s.item.id];
+  else s.item.action();
+  drawMenu();
+}
+function toggleMenu() {
+  const show = !menu.object3D.visible;
+  menu.object3D.visible = show; menu.classList.toggle('hit', show);
+  scene.querySelectorAll('[raycaster]').forEach(e => e.components.raycaster.refreshObjects());
+}
+function pointing() {                     // the spot the laser is on, if any
+  if (!menu.object3D.visible) return null;
+  for (const id of ['right', 'mouse']) {
+    const rc = document.getElementById(id).components.raycaster;
+    const hit = rc && rc.data.enabled && rc.getIntersection(menu);
+    if (hit && hit.uv) return { spot: spotAt(hit.uv) };
+  }
+  return null;
+}
+function openSite(url) {
+  const go = () => { location.href = url; };
+  const s = scene.renderer.xr.getSession();
+  if (s) s.end().then(go, go); else window.open(url, '_blank');
+}
+
+/* ---- where things are ---- */
+const head = () => cam.object3D.getWorldPosition(new T.Vector3());
+function ahead(dist, down) {              // a point in front of your eyes
+  const d = new T.Vector3(0, 0, -1).applyQuaternion(cam.object3D.getWorldQuaternion(new T.Quaternion()));
+  d.y = 0; d.normalize();
+  const p = head().addScaledVector(d, dist); p.y -= down; return p;
+}
+function readHands() {
+  hands.left = hands.right = null;
+  const xr = scene.renderer.xr, s = xr.getSession(), f = scene.frame, space = xr.getReferenceSpace();
+  if (!s || !f || !space) return;
+  for (const src of s.inputSources) {
+    if (src.handedness !== 'left' && src.handedness !== 'right') continue;
+    const grip = src.gripSpace && f.getPose(src.gripSpace, space), ray = f.getPose(src.targetRaySpace, space);
+    const pose = grip || ray; if (!pose || !ray) continue;
+    const q = ray.transform.orientation;
+    hands[src.handedness] = {
+      pad: src.gamepad, pos: new T.Vector3().copy(pose.transform.position),
+      tip: new T.Vector3().copy(ray.transform.position),
+      quat: new T.Quaternion(q.x, q.y, q.z, q.w),
+      dir: new T.Vector3(0, 0, -1).applyQuaternion(new T.Quaternion(q.x, q.y, q.z, q.w)),
+    };
+  }
+}
+const down = (h, i) => !!(h && h.pad && h.pad.buttons[i] && h.pad.buttons[i].pressed);
+function tapped(name, now) { const t = now && !was[name]; was[name] = now; return t; }
+
+/* ---- drawing in the air ---- */
+const SIDES = 6, MAXP = 500;
+function startStroke(p) {
+  const geo = new T.BufferGeometry(), n = MAXP * SIDES;
+  for (const k of ['position', 'normal', 'color']) geo.setAttribute(k, new T.BufferAttribute(new Float32Array(n * 3), 3));
+  const idx = [];
+  for (let i = 0; i < MAXP - 1; i++) for (let j = 0; j < SIDES; j++) {
+    const a = i * SIDES + j, b = i * SIDES + (j + 1) % SIDES;
+    idx.push(a, b, a + SIDES, b, b + SIDES, a + SIDES);
+  }
+  geo.setIndex(idx); geo.setDrawRange(0, 0);
+  const mesh = new T.Mesh(geo, new T.MeshLambertMaterial({ vertexColors: true, side: T.DoubleSide }));
+  mesh.frustumCulled = false; scene.object3D.add(mesh);
+  stroke = { mesh, n: 0, last: p.clone() }; strokes.push(stroke);
+}
+function addPoint(p) {
+  const dir = p.clone().sub(stroke.last), len = dir.length();
+  if (len < 0.004 || stroke.n >= MAXP) return;
+  dir.divideScalar(len);
+  if (stroke.n === 0) ring(stroke.last, dir);
+  ring(p, dir); stroke.last.copy(p);
+  stroke.mesh.geometry.setDrawRange(0, (stroke.n - 1) * SIDES * 6);
+}
+function ring(p, dir) {
+  const a = stroke.mesh.geometry.attributes, r = [0.002, 0.005, 0.012][penSize];
+  const u = new T.Vector3(0, 1, 0); if (Math.abs(dir.y) > 0.9) u.set(1, 0, 0);
+  u.cross(dir).normalize(); const v = dir.clone().cross(u);
+  const c = on.rainbowPen ? new T.Color().setHSL((hue = (hue + 0.012) % 1), 1, 0.55) : new T.Color(PEN_COLORS[penColor]);
+  for (let j = 0; j < SIDES; j++) {
+    const t = j / SIDES * Math.PI * 2, i = stroke.n * SIDES + j;
+    const nx = u.clone().multiplyScalar(Math.cos(t)).addScaledVector(v, Math.sin(t));
+    a.position.setXYZ(i, p.x + nx.x * r, p.y + nx.y * r, p.z + nx.z * r);
+    a.normal.setXYZ(i, nx.x, nx.y, nx.z); a.color.setXYZ(i, c.r, c.g, c.b);
+  }
+  a.position.needsUpdate = a.normal.needsUpdate = a.color.needsUpdate = true;
+  stroke.n++;
+}
+function undo() {
+  const s = strokes.pop(); if (!s) return;
+  scene.object3D.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh.material.dispose();
+  if (s === stroke) stroke = null;
+}
+
+/* ---- things you can grab and throw ---- */
+function addThing(kind) {
+  if (things.length >= 40) removeThing(things[0]);
+  const geo = kind === 'block' ? new T.BoxGeometry(0.18, 0.18, 0.18)
+    : kind === 'ball' ? new T.SphereGeometry(0.1, 24, 16) : new T.TorusGeometry(0.1, 0.03, 12, 28);
+  const mesh = new T.Mesh(geo, new T.MeshLambertMaterial({ color: new T.Color().setHSL(Math.random(), 0.85, 0.55) }));
+  mesh.position.copy(ahead(0.8, 0.1)).add(new T.Vector3(rand(-0.15, 0.15), 0, rand(-0.1, 0.1)));
+  scene.object3D.add(mesh);
+  things.push({ mesh, r: kind === 'block' ? 0.09 : kind === 'ball' ? 0.1 : 0.13, v: new T.Vector3() });
+}
+function removeThing(t) {
+  things.splice(things.indexOf(t), 1); scene.object3D.remove(t.mesh); t.mesh.geometry.dispose(); t.mesh.material.dispose();
+  if (held && held.t === t) held = null;
+}
+function clearThings() { [...things].forEach(removeThing); }
+function grab(h) {
+  let best = null, score = 0.3;
+  const all = info.visible ? [...things, { mesh: info, panel: true }] : things;
+  for (const t of all) {                  // near your hand, or where the laser points
+    const to = t.mesh.position.clone().sub(h.tip), along = to.dot(h.dir);
+    const near = to.length();
+    const off = along > 0 && along < 6 ? to.addScaledVector(h.dir, -along).length() + 0.05 : 9;
+    const d = Math.min(near, off);
+    if (d < score) { score = d; best = t; }
+  }
+  if (!best) return;
+  const inv = h.quat.clone().invert();
+  held = { t: best, off: best.mesh.position.clone().sub(h.tip).applyQuaternion(inv), rot: inv.clone().multiply(best.mesh.quaternion), v: new T.Vector3() };
+  buzz(0.4, 30);
+}
+function carry(h, dt) {
+  const m = held.t.mesh, before = m.position.clone(), stick = (h.pad.axes && h.pad.axes[2]) || 0;
+  m.position.copy(held.off).applyQuaternion(h.quat).add(h.tip);
+  if (!held.t.panel) {
+    m.quaternion.copy(h.quat).multiply(held.rot);
+    if (Math.abs(stick) > 0.2) m.scale.setScalar(Math.min(6, Math.max(0.3, m.scale.x * (1 + stick * dt * 1.5))));
+  }
+  held.v.lerp(m.position.clone().sub(before).divideScalar(dt), 0.35);
+}
+function moveThings(dt) {
+  for (const t of things) {
+    if (held && held.t === t) continue;
+    const p = t.mesh.position, r = t.r * t.mesh.scale.x;
+    if (on.float) t.v.multiplyScalar(1 - 0.4 * dt); else t.v.y -= 9.8 * dt;
+    p.addScaledVector(t.v, dt);
+    const spin = t.v.length() * dt * 2; if (spin > 0.002) t.mesh.rotateX(spin);
+    if (p.y < r) { p.y = r; t.v.y = t.v.y < -0.6 ? -t.v.y * (on.bouncy ? 0.92 : 0.45) : 0; t.v.x *= 0.85; t.v.z *= 0.85; }
+  }
+}
+
+/* ---- clock, timer and FPS panel ---- */
+let infoArt;
+function drawInfo() {
+  const g = infoArt.g, left = Math.ceil((timerEnd - Date.now()) / 1000);
+  g.clearRect(0, 0, 640, 400); round(g, 6, 6, 628, 388, 48, '#0d0d18', MENU_COLOR);
+  const lines = [];
+  if (on.clock) lines.push([new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }), '#fff']);
+  if (timerEnd) lines.push(['Timer ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0'), '#ffd23f']);
+  if (on.fps) lines.push([fps + ' FPS', '#3ddc84']);
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `bold ${lines.length === 1 ? 110 : 84}px system-ui,sans-serif`;
+  lines.forEach(([text, color], i) => { g.fillStyle = color; g.fillText(text, 320, 400 * (i + 1) / (lines.length + 1), 590); });
+  infoArt.tex.needsUpdate = true;
+}
+function tickInfo(time) {
+  if (timerEnd && Date.now() >= timerEnd) {
+    timerEnd = 0; for (let i = 0; i < 5; i++) setTimeout(() => { beep(950, 0.3); buzz(1, 200); }, i * 450);
+  }
+  const show = !!(on.clock || on.fps || timerEnd);
+  if (show && !info.visible) info.position.copy(ahead(0.9, 0)).add(new T.Vector3(0, 0.12, 0));
+  info.visible = show;
+  if (show) { info.lookAt(head()); if (time - infoTime > 250) { infoTime = time; drawInfo(); } }
+  else if (held && held.t.panel) held = null;
+}
+
+/* ---- set everything up ---- */
+function build() {
+  art = picture(CW, CH);
+  menuMesh = new T.Mesh(new T.PlaneGeometry(MW, MH), new T.MeshBasicMaterial({ map: art.tex, transparent: true }));
+  menuMesh.renderOrder = 5; menu.setObject3D('mesh', menuMesh); drawMenu();
+  menu.addEventListener('click', e => {
+    const hit = e.detail.intersection, s = hit && hit.uv && menu.object3D.visible && spotAt(hit.uv);
+    if (s) press(s);
   });
+
+  infoArt = picture(640, 400);
+  info = new T.Mesh(new T.PlaneGeometry(0.32, 0.2), new T.MeshBasicMaterial({ map: infoArt.tex, transparent: true }));
+  info.visible = false; info.renderOrder = 4; scene.object3D.add(info);
+
+  tintBall = new T.Mesh(new T.SphereGeometry(40, 24, 16), new T.MeshBasicMaterial({ side: T.BackSide, transparent: true, depthWrite: false }));
+  tintBall.renderOrder = -10; tintBall.visible = false; scene.object3D.add(tintBall);
+
+  const dots = (n, size, make) => {
+    const p = []; for (let i = 0; i < n; i++) p.push(...make());
+    const geo = new T.BufferGeometry(); geo.setAttribute('position', new T.Float32BufferAttribute(p, 3));
+    const pts = new T.Points(geo, new T.PointsMaterial({ color: '#fff', size, transparent: true, depthWrite: false }));
+    pts.frustumCulled = false; pts.visible = false; scene.object3D.add(pts); return pts;
+  };
+  stars = dots(500, 0.14, () => { const v = new T.Vector3().randomDirection().multiplyScalar(rand(12, 20)); return [v.x, v.y, v.z]; });
+  snow = dots(500, 0.025, () => [rand(-4, 4), rand(0, 3), rand(-4, 4)]);
+  grid = new T.GridHelper(10, 20, MENU_COLOR, MENU_COLOR); grid.position.y = 0.01; grid.visible = false; scene.object3D.add(grid);
+  pen = new T.Mesh(new T.SphereGeometry(0.006, 12, 8), new T.MeshBasicMaterial()); pen.visible = false; scene.object3D.add(pen);
+}
+
+if (!window.AFRAME) addEventListener('load', () => {
+  document.getElementById('help').textContent = 'The 3D engine could not load. Check your internet, then refresh the page.';
+});
+else AFRAME.registerComponent('vr-menu', {
+  init() {
+    T = AFRAME.THREE; scene = this.el;
+    const $ = q => document.querySelector(q);
+    scene.addEventListener('loaded', () => { cam = $('#cam'); menu = $('#menu'); build(); this.ready = true; });
+    scene.addEventListener('enter-vr', () => { $('#mouse').removeAttribute('cursor'); $('#mouse').setAttribute('raycaster', 'enabled', false); });
+    scene.addEventListener('exit-vr', () => { $('#mouse').setAttribute('raycaster', 'enabled', true); $('#mouse').setAttribute('cursor', 'rayOrigin: mouse'); });
+  },
+  tick(time, ms) {
+    if (!this.ready) return;
+    const dt = Math.min(Math.max(ms, 1) / 1000, 0.05);
+    readHands();
+    const L = hands.left, R = hands.right;
+    frames++; if (time - fpsTime > 1000) { fps = Math.round(frames * 1000 / (time - fpsTime)); frames = 0; fpsTime = time; }
+
+    // menu: follows your left hand unless it is pinned
+    if (tapped('x', down(L, 4))) toggleMenu();
+    if (tapped('y', down(L, 5))) { on.pin = !on.pin; beep(500, 0.08); drawMenu(); }
+    const m = menu.object3D;
+    if (!on.pin || !this.placed) {
+      if (L) { m.position.copy(L.pos); m.position.y += 0.23; }
+      else m.position.copy(ahead(0.6, scene.renderer.xr.isPresenting ? 0.1 : 0));
+      m.lookAt(head()); this.placed = true;
+    }
+
+    // laser: which button is it on?
+    const at = pointing(), key = at && at.spot ? at.spot.key : null;
+    if (key !== hover) { hover = key; if (key) buzz(0.15, 10); drawMenu(); }
+
+    // drawing with the right trigger
+    pen.visible = !!(on.draw && R);
+    if (R) {
+      const tip = R.tip.clone().addScaledVector(R.dir, 0.05);
+      pen.position.copy(tip); pen.material.color.set(PEN_COLORS[penColor]);
+      const trig = down(R, 0), began = tapped('trigger', trig);
+      if (on.draw && began && !at) startStroke(tip);
+      if (stroke) { if (trig) addPoint(tip); else { if (stroke.n < 2) undo(); stroke = null; } }
+      if (tapped('a', down(R, 4))) { undo(); buzz(0.3, 30); }
+      // grabbing with the right grip
+      const grip = down(R, 1);
+      if (tapped('grip', grip)) grab(R);
+      if (held) { if (grip) carry(R, dt); else { if (!held.t.panel) held.t.v.copy(held.v); held = null; } }
+    } else { stroke = null; held = null; }
+    moveThings(dt);
+    tickInfo(time);
+
+    // room effects
+    const tm = tintBall.material;
+    tintBall.visible = !!(tint || on.dark || on.rainbow); tintBall.position.copy(head());
+    if (on.rainbow) { hue = (hue + dt * 0.12) % 1; tm.color.setHSL(hue, 1, 0.5); tm.opacity = on.dark ? 0.6 : 0.35; }
+    else if (tint) { tm.color.set(TINTS[tint]); if (on.dark) tm.color.multiplyScalar(0.25); tm.opacity = on.dark ? 0.75 : 0.35; }
+    else { tm.color.set('#000'); tm.opacity = 0.75; }
+    stars.visible = !!on.stars; stars.position.copy(head()); stars.rotation.y += dt * 0.01;
+    grid.visible = !!on.grid; snow.visible = !!on.snow;
+    if (on.snow) {
+      const p = snow.geometry.attributes.position;
+      for (let i = 0; i < p.count; i++) { let y = p.getY(i) - dt * (0.35 + (i % 7) * 0.05); if (y < 0) y += 3; p.setY(i, y); p.setX(i, p.getX(i) + Math.sin(time / 900 + i) * dt * 0.08); }
+      p.needsUpdate = true;
+    }
+  }
+});
 </script>
+</head>
+<body>
+<div id="help">On your Quest: press the <b>AR</b> button at the bottom right. On a PC you can click the buttons to try the menu.</div>
+<a-scene vr-menu xr-mode-ui="XRMode: ar" webxr="optionalFeatures: local-floor" renderer="antialias: true; alpha: true">
+  <a-sky color="#23233f" hide-on-enter-ar></a-sky>
+  <a-entity light="type: ambient; intensity: 1.8"></a-entity>
+  <a-entity light="type: directional; intensity: 2" position="1 3 2"></a-entity>
+  <a-entity id="mouse" cursor="rayOrigin: mouse" raycaster="objects: .hit"></a-entity>
+  <a-entity id="menu" class="hit"></a-entity>
+  <a-entity id="cam" camera="near: 0.02" position="0 1.6 0" look-controls wasd-controls="enabled: false"></a-entity>
+  <a-entity id="right" laser-controls="hand: right; model: false" raycaster="objects: .hit; far: 3; lineColor: #ffffff; lineOpacity: 0.7"></a-entity>
+</a-scene>
+</body>
+</html>
