@@ -1,0 +1,14 @@
+<script src="https://aframe.io/releases/1.7.0/aframe.min.js"></script>
+<a-scene>
+  <a-sky color="#87CEEB"></a-sky>
+  <a-plane rotation="-90 0 0" width="30" height="30" color="#4CAF50"></a-plane>
+  <a-box id="box" class="hit" position="0 1.5 -3" color="red"
+    animation="property: rotation; to: 0 360 0; loop: true; dur: 5000"></a-box>
+  <a-entity laser-controls="hand: right" raycaster="objects: .hit"></a-entity>
+</a-scene>
+<script>
+  const box = document.querySelector('#box');
+  box.addEventListener('click', () => {
+    box.setAttribute('color', '#' + Math.random().toString(16).slice(2, 8));
+  });
+</script>
